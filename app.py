@@ -66,17 +66,46 @@ app.config.update(
     PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
 )
 
-# A private key for login cookies, created once and stored in /instance
-os.makedirs(os.path.join(BASE_DIR, "instance"), exist_ok=True)
-_key_file = os.path.join(BASE_DIR, "instance", "secret.key")
-if not os.path.exists(_key_file):
-    with open(_key_file, "w") as fh:
-        fh.write(secrets.token_hex(32))
-with open(_key_file) as fh:
-    app.secret_key = fh.read().strip()
-
 db.init_db(app)
 app.teardown_appcontext(db.close_db)
+
+_static_view = app.view_functions["static"]
+
+
+def _static_with_db_uploads(filename):
+    """Serve bundled static files; fall back to images uploaded into the database."""
+    from werkzeug.exceptions import NotFound
+    try:
+        return _static_view(filename=filename)
+    except NotFound:
+        if not filename.startswith("uploads/"):
+            raise
+        row = query("SELECT mime_type, data FROM upload_files WHERE name=?", (filename[len("uploads/"):],), one=True)
+        if row is None:
+            raise
+        resp = app.response_class(bytes(row["data"]), mimetype=row["mime_type"] or "application/octet-stream")
+        resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return resp
+
+
+app.view_functions["static"] = _static_with_db_uploads
+
+# A private key for login cookies. On Vercel (read-only filesystem) it comes from
+# SECRET_KEY or is created once and kept in the database; locally it lives in /instance.
+if os.environ.get("SECRET_KEY", "").strip():
+    app.secret_key = os.environ["SECRET_KEY"].strip()
+elif db.USE_PG:
+    with app.app_context():
+        execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('secret_key', ?)", (secrets.token_hex(32),))
+        app.secret_key = query("SELECT value FROM settings WHERE key='secret_key'", one=True)["value"]
+else:
+    os.makedirs(os.path.join(BASE_DIR, "instance"), exist_ok=True)
+    _key_file = os.path.join(BASE_DIR, "instance", "secret.key")
+    if not os.path.exists(_key_file):
+        with open(_key_file, "w") as fh:
+            fh.write(secrets.token_hex(32))
+    with open(_key_file) as fh:
+        app.secret_key = fh.read().strip()
 
 # Bootstrap a secure server-side password hash for a first-time installation.
 # Existing installations keep their existing hash.
@@ -989,6 +1018,11 @@ def save_upload(file):
     if ext not in (".jpg", ".jpeg", ".png", ".webp", ".gif") or not head.startswith(SIGS):
         raise ValueError("Please upload a real JPG, PNG, WEBP or GIF image.")
     name = f"{secrets.token_hex(8)}{ext}"
+    if db.USE_PG:
+        mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+                ".webp": "image/webp", ".gif": "image/gif"}[ext]
+        execute("INSERT INTO upload_files (name, mime_type, data) VALUES (?, ?, ?)", (name, mime, file.stream.read()))
+        return f"uploads/{name}"
     os.makedirs(UPLOAD_DIR, exist_ok=True)
     file.save(os.path.join(UPLOAD_DIR, name))
     return f"uploads/{name}"
@@ -996,6 +1030,9 @@ def save_upload(file):
 
 def drop_file(path):
     if path and path.startswith("uploads/"):
+        if db.USE_PG:
+            execute("DELETE FROM upload_files WHERE name=?", (path[len("uploads/"):],))
+            return
         try:
             os.remove(os.path.join(BASE_DIR, "static", path))
         except OSError:
@@ -1168,6 +1205,16 @@ def admin_security():
 @app.route("/admin/backup")
 @admin_required
 def admin_backup():
+    if db.USE_PG:
+        import json
+        tables = [r["table_name"] for r in query(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_name <> 'upload_files'")]
+        dump = {t: [dict(r) for r in query(f'SELECT * FROM "{t}"')] for t in tables}
+        dump.get("settings", []).sort(key=lambda r: r.get("key", ""))
+        dump["settings"] = [r for r in dump.get("settings", []) if r.get("key") != "secret_key"]
+        resp = app.response_class(json.dumps(dump, default=str, ensure_ascii=False, indent=1), mimetype="application/json")
+        resp.headers["Content-Disposition"] = f'attachment; filename="nexora-backup-{datetime.now():%Y%m%d-%H%M}.json"'
+        return resp
     return send_file(db.DB_PATH, as_attachment=True, download_name=f"nexora-backup-{datetime.now():%Y%m%d-%H%M}.db")
 
 
