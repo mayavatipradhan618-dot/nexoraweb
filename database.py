@@ -10,6 +10,146 @@ from flask import g
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 DB_PATH = os.path.join(BASE_DIR, "instance", "nexora.db")
 
+# When DATABASE_URL is set (Vercel + Neon), the same SQLite-style SQL used across
+# the app is translated to PostgreSQL by the small adapter below.
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+USE_PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))
+
+_UPSERT_KEYS = {"settings": ("key",), "stats": ("day", "path")}
+
+
+def _translate(sql):
+    """Convert SQLite dialect bits used by this app into PostgreSQL."""
+    s = sql
+    on_conflict = ""
+    m = re.match(r"\s*INSERT\s+OR\s+(REPLACE|IGNORE)\s+INTO\s+(\w+)\s*\(([^)]*)\)", s, re.I)
+    if m:
+        mode, table, cols = m.group(1).upper(), m.group(2), [c.strip() for c in m.group(3).split(",")]
+        s = re.sub(r"INSERT\s+OR\s+(REPLACE|IGNORE)\s+INTO", "INSERT INTO", s, count=1, flags=re.I)
+        keys = _UPSERT_KEYS.get(table)
+        if mode == "IGNORE" or not keys:
+            on_conflict = " ON CONFLICT DO NOTHING"
+        else:
+            updates = ", ".join(f"{c}=EXCLUDED.{c}" for c in cols if c not in keys)
+            on_conflict = f" ON CONFLICT ({', '.join(keys)}) DO " + (f"UPDATE SET {updates}" if updates else "NOTHING")
+    s = re.sub(r"(?<![A-Za-z])LIKE(?![A-Za-z])", "ILIKE", s)
+    out, in_quote = [], False
+    for ch in s:
+        if ch == "'":
+            in_quote = not in_quote
+        if ch == "%":
+            out.append("%%")
+        elif ch == "?" and not in_quote:
+            out.append("%s")
+        else:
+            out.append(ch)
+    s = "".join(out).rstrip().rstrip(";") + on_conflict
+    returning = False
+    ins = re.match(r"\s*INSERT\s+INTO\s+(\w+)", s, re.I)
+    if ins and ins.group(1) not in _UPSERT_KEYS and ins.group(1) not in ("upload_files",) and " RETURNING " not in s.upper():
+        s += " RETURNING id"
+        returning = True
+    return s, returning
+
+
+def _pg_value(v):
+    from decimal import Decimal
+    if isinstance(v, Decimal):
+        return int(v) if v == v.to_integral_value() else float(v)
+    if isinstance(v, (datetime,)):
+        return v.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(v, memoryview):
+        return bytes(v)
+    return v
+
+
+def _pg_arg(v):
+    return int(v) if isinstance(v, bool) else v
+
+
+class Row(dict):
+    """Behaves like sqlite3.Row: access by column name or position."""
+
+    def __init__(self, cols, values):
+        super().__init__(zip(cols, values))
+        self._values = tuple(values)
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
+class _PgCursor:
+    def __init__(self, cur, returning):
+        self.lastrowid = None
+        self.rowcount = cur.rowcount
+        rows = []
+        if cur.description:
+            cols = [d.name for d in cur.description]
+            rows = [Row(cols, [_pg_value(v) for v in r]) for r in cur.fetchall()]
+        if returning:
+            self.lastrowid = rows[0][0] if rows else None
+            rows = []
+        self._rows = rows
+        cur.close()
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def close(self):
+        pass
+
+
+class _PgConnection:
+    def __init__(self):
+        import psycopg
+        self._con = psycopg.connect(DATABASE_URL, autocommit=True, prepare_threshold=None)
+
+    def execute(self, sql, args=()):
+        pg_sql, returning = _translate(sql)
+        params = tuple(_pg_arg(a) for a in (args or ()))
+        cur = self._con.cursor()
+        cur.execute(pg_sql, params)
+        return _PgCursor(cur, returning)
+
+    def executemany(self, sql, seq):
+        for args in seq:
+            self.execute(sql, args)
+
+    def executescript(self, script):
+        pg = script.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
+        pg = pg.replace("DEFAULT CURRENT_TIMESTAMP", "DEFAULT to_char(now(), 'YYYY-MM-DD HH24:MI:SS')")
+        with self._con.cursor() as cur:
+            cur.execute(pg)
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        self._con.close()
+
+
+def connect():
+    if USE_PG:
+        return _PgConnection()
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def column_names(con, table):
+    if USE_PG:
+        rows = con.execute("SELECT column_name FROM information_schema.columns WHERE table_name=?", (table,)).fetchall()
+        return {r[0] for r in rows}
+    return {row[1] for row in con.execute(f"PRAGMA table_info({table})").fetchall()}
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS projects (
@@ -190,8 +330,7 @@ CREATE INDEX IF NOT EXISTS idx_ai_history_created ON ai_action_history(status, c
 
 def get_db():
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH)
-        g.db.row_factory = sqlite3.Row
+        g.db = connect()
     return g.db
 
 
@@ -318,11 +457,15 @@ POSTS = [
 
 
 def init_db(app):
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    con = sqlite3.connect(DB_PATH)
+    if not USE_PG:
+        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    con = connect()
     con.executescript(SCHEMA)
+    con.executescript("CREATE TABLE IF NOT EXISTS upload_files (name TEXT PRIMARY KEY, mime_type TEXT, data BLOB);"
+                      if not USE_PG else
+                      "CREATE TABLE IF NOT EXISTS upload_files (name TEXT PRIMARY KEY, mime_type TEXT, data BYTEA);")
     def ensure_column(table, name, definition):
-        columns = {row[1] for row in con.execute(f"PRAGMA table_info({table})").fetchall()}
+        columns = column_names(con, table)
         if name not in columns:
             con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
